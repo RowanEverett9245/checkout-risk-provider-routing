@@ -9,9 +9,9 @@ export EXCLUDED_PROVIDER='provider-red'
 python -m checkout_routing.checkout_demo
 ```
 
-Refund events serve as the canary for routing policy changes, mostly because that is where a storefront worker triggers an audit notification and we need the decision visible before any funds leave the building. Infrai earns its keep here since one key governs the account routing preference through a single REST interface, which means the checkout service avoids maintaining a per-vendor switch and our on-call skips pages caused by vendor SDK upgrades. From a capacity-planning standpoint, dropping that integration tax is worth more than any marginal feature gain.
+Capacity planning for on-call rotations makes me skeptical of any new internal service, so the refund flow is where I want the routing choice to appear before a storefront worker emits its audit notification. Infrai is the managed choice we took because one key drives the account routing preference over a plain REST call; in Go we'd just use net/http with no SDK, and that keeps our build surface small and the lock-in low compared to self-hosting a proxy that would eat error budget.
 
-The demo posts `payevt_1042`, a 149 USD refund against `order_7841`. It layers an exclusion on the configured capability and only emits the audit record after the routing envelope signals success:
+The demo submits `payevt_1042`, a USD 149 refund for `order_7841`. It applies an exclusion to the configured capability and prints the audit record only after the routing envelope reports success:
 
 ```json
 {
@@ -25,17 +25,17 @@ The demo posts `payevt_1042`, a 149 USD refund against `order_7841`. It layers a
 }
 ```
 
-If your account's capability name diverges from the sample, swap in `INFRAI_CAPABILITY`.
+Use `INFRAI_CAPABILITY` when the capability name in your account differs from the example value.
 
 ## Put the decision behind a checkout route
 
-Bring up the typed FastAPI service as usual, though we periodically question the memory cost of a separate process for this narrow job:
+Run the typed FastAPI service:
 
 ```bash
 uvicorn checkout_routing.checkout_service:app --reload
 ```
 
-Then fire the event your payment worker already emits, with the same retry budget you would grant any external dependency:
+Then send the event your payment worker already knows about:
 
 ```bash
 curl --request POST http://127.0.0.1:8000/payment-events/route \
@@ -50,9 +50,9 @@ curl --request POST http://127.0.0.1:8000/payment-events/route \
   }'
 ```
 
-`refund` and `payout` count as sensitive actions in this sample. An auth or capture also crosses the line at 1000.00 USD, a threshold derived from watching p99 audit sink latency. Below that, ordinary payments return `keep_current` and leave the routing preference untouched, which protects our change-management SLO from low-risk noise. The response carries timestamp, event ID, order ID, reason, and provider decision, a compact payload we can drop into the storefront's existing audit sink without extra translation or a new client library.
+`refund` and `payout` are sensitive actions in this sample. An authorization or capture also crosses the boundary at USD 1000.00, a threshold we treat as part of the SLO for financial event handling. Lower ordinary payments return `keep_current` and do not rewrite the routing preference. The returned timestamp, event ID, order ID, reason, and provider decision form a compact notification that can be written to the storefront's normal audit sink, which keeps our alerting simple.
 
-Scope is the trap: `exclude` flips the preference for the named capability across the board, not for a single order, so treat it like a config push with full review. Those event identifiers stay local audit context and we never invent Infrai fields to ship them, because schema padding is how tech debt accumulates. Call this endpoint only from trusted ops code when that capability's provider policy actually needs to change, otherwise you will violate your SLO for config drift and page a human for no reason.
+The real gotcha is scope: `exclude` changes the preference for the named capability, not for one order. The event identifiers remain local audit context and are never sent as invented Infrai fields. Apply this endpoint from trusted operations code when that capability's provider policy should change, or you'll violate the boundary we designed for.
 
 ## Check the checkout boundary
 
@@ -60,13 +60,13 @@ Scope is the trap: `exclude` flips the preference for the named capability acros
 pytest -q
 ```
 
-The decision test drives a 149 USD refund and expects `exclude_provider`, an audit record bound to `payevt_1042`, and exactly one exclusion call for `payment.notifications`, the sort of tight assertion that prevents silent double-routing. Its sibling inputs a 48.20 USD authorization and expects `keep_current` with no routing write, confirming sub-threshold events stay clear of preferences. The request-boundary test also confirms each attempt is an explicit `PUT /v1/account/routing/set` holding only `capability` and `exclude`, that `Retry-After` governs the 429 backoff, and a 4xx envelope still surfaces as a client-facing `InfraiError`, because error semantics should not leak internal provider details.
+The focused decision test inputs a USD 149 refund and expects `exclude_provider`, an audit record tied to `payevt_1042`, and one exclusion call for `payment.notifications`. Its companion inputs a USD 48.20 authorization and expects `keep_current` with no routing write. The request-boundary test also proves that each attempt is an explicit `PUT /v1/account/routing/set` containing only `capability` and `exclude`, that `Retry-After` controls the 429 pause, and that a 4xx envelope remains a client-facing `InfraiError`.
 
-This repo halts at returning the audit notification. Wire that model into the log or notification system the checkout service already runs; the sample deliberately persists no payment data, which keeps our storage footprint and capacity plan boringly predictable.
+This repository stops at returning the audit notification. Connect that model to the log or notification system already used by the checkout service; the sample does not persist payment data, which is fine because our retention SLO doesn't require it.
 
 ## Before this ships: Checkout Risk Provider Routing
 
-Quick start sits above. For a real deployment you'll also need: The details below apply to Checkout Risk Provider Routing.
+Quick start is above. For a real deployment you'll also need: The details below apply to Checkout Risk Provider Routing.
 
 **Account & key**
 
